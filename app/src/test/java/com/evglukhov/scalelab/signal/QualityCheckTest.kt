@@ -8,6 +8,31 @@ import org.junit.Test
 
 class QualityCheckTest {
 
+    private fun checkFirst(change: (CycleFeatures) -> CycleFeatures): QualityFlag {
+        val original = features()
+        val cycles = original.cycles.toMutableList()
+        cycles[0] = change(cycles.first())
+        return QualityCheck.check(
+            original.copy(cycles = cycles), goodCadence, 20f,
+            config = com.evglukhov.scalelab.experiment.TrialConfig(),
+        ).flag
+    }
+
+    @Test
+    fun checksAllPhaseDurations() {
+        assertEquals(QualityFlag.OK, checkFirst { it })
+        assertEquals(QualityFlag.INCOMPLETE_CYCLES, checkFirst { it.copy(baselineSpanMs = 100.0) })
+        assertEquals(QualityFlag.INCOMPLETE_CYCLES, checkFirst { it.copy(pulseSpanMs = 50.0) })
+        assertEquals(QualityFlag.INCOMPLETE_CYCLES, checkFirst { it.copy(decaySpanMs = 0.0) })
+    }
+
+    @Test
+    fun rejectsIndividualBadCycles() {
+        assertEquals(QualityFlag.NO_RESPONSE, checkFirst { it.copy(pulseRms = 0.0) })
+        assertEquals(QualityFlag.DRIFT, checkFirst { it.copy(baselineDrift = -0.5) })
+        assertEquals(QualityFlag.UNSTABLE_BASELINE, checkFirst { it.copy(baselineStd = 0.5) })
+    }
+
     private val goodCadence = CadenceStats(
         sampleCount = 400,
         durationSec = 4.0,
@@ -19,27 +44,68 @@ class QualityCheckTest {
     )
 
     private fun features(
-        sampleCount: Int = 400,
+        sampleCount: Int = 1200,
         baselineStd: Double = 0.01,
         maxRaw: Double = 10.3,
         drift: Double = 0.0,
+        pulseRms: Double = 0.35,
+        maxAbsAxis: Double = 9.9,
+        cycleCount: Int = 3,
     ) = ChannelFeatures(
         sampleCount = sampleCount,
         sampleRateHz = 100.0,
         baselineMean = 9.81,
         baselineRms = 0.01,
         baselineStd = baselineStd,
-        pulseRms = 0.35,
+        pulseRms = pulseRms,
         decayRms = 0.1,
         peak = 0.5,
         maxRawMagnitude = maxRaw,
+        maxAbsAx = maxAbsAxis,
+        maxAbsAy = maxAbsAxis,
+        maxAbsAz = maxAbsAxis,
         peakHz = 10.0,
         bands = emptyList(),
         decayEnergy = 0.01,
         decayRatePerSec = 3.0,
-        deltaRms = 0.34,
+        deltaRms = pulseRms - 0.01,
         onsetOffsetMs = 5.0,
         baselineDrift = drift,
+        cycles = List(cycleCount) {
+            CycleFeatures(
+                index = it + 1,
+                sampleCount = sampleCount / cycleCount.coerceAtLeast(1),
+                baselineMean = 9.81,
+                baselineRms = 0.01,
+                baselineStd = baselineStd,
+                baselineSpanMs = 1990.0,
+                pulseSpanMs = 390.0,
+                decaySpanMs = 1590.0,
+                pulseSampleCount = 40,
+                decaySampleCount = 160,
+                pulseRms = pulseRms,
+                decayRms = 0.1,
+                peak = 0.5,
+                peakHz = 10.0,
+                bands = emptyList(),
+                decayEnergy = 0.01,
+                decayRatePerSec = 3.0,
+                deltaRms = pulseRms - 0.01,
+                onsetOffsetMs = 5.0,
+                baselineDrift = drift,
+                maxAbsAx = maxAbsAxis,
+                maxAbsAy = maxAbsAxis,
+                maxAbsAz = maxAbsAxis,
+            )
+        },
+        repeatability = Repeatability(
+            cycleCount = cycleCount,
+            pulseRmsStd = 0.01,
+            pulseRmsCv = 0.03,
+            peakHzStd = 0.2,
+            peakStd = 0.02,
+            deltaRmsStd = 0.01,
+        ),
     )
 
     @Test
@@ -73,7 +139,7 @@ class QualityCheckTest {
 
     @Test
     fun `клиппинг датчика отклоняется`() {
-        val result = QualityCheck.check(features(maxRaw = 78.0), goodCadence, maxRange = 78.4f)
+        val result = QualityCheck.check(features(maxRaw = 78.0, maxAbsAxis = 78.0), goodCadence, maxRange = 78.4f)
         assertFalse(result.ok)
         assertEquals(QualityFlag.CLIPPED, result.flag)
     }
@@ -91,5 +157,51 @@ class QualityCheckTest {
         val result = QualityCheck.check(features(drift = 0.7), goodCadence, maxRange = 78.4f)
         assertFalse(result.ok)
         assertEquals(QualityFlag.DRIFT, result.flag)
+    }
+
+    @Test
+    fun `клиппинг одной оси отклоняется даже при нормальном модуле`() {
+        // Модуль 10.3 м/с² далёк от предела, но ось X упёрлась в диапазон.
+        val result = QualityCheck.check(features(maxRaw = 10.3, maxAbsAxis = 78.0), goodCadence, maxRange = 78.4f)
+        assertFalse(result.ok)
+        assertEquals(QualityFlag.CLIPPED, result.flag)
+    }
+
+    @Test
+    fun `отсутствие отклика вибромотора отклоняется`() {
+        val result = QualityCheck.check(features(pulseRms = 0.005), goodCadence, maxRange = 78.4f)
+        assertFalse(result.ok)
+        assertEquals(QualityFlag.NO_RESPONSE, result.flag)
+    }
+
+    @Test
+    fun `отклик на уровне фона отклоняется`() {
+        val result = QualityCheck.check(features(pulseRms = 0.015), goodCadence, maxRange = 78.4f)
+        assertFalse(result.ok)
+        assertEquals(QualityFlag.NO_RESPONSE, result.flag)
+    }
+
+    @Test
+    fun `неполный набор циклов отклоняется`() {
+        val result = QualityCheck.check(
+            features(cycleCount = 1),
+            goodCadence,
+            maxRange = 78.4f,
+            expectedCycles = 3,
+        )
+        assertFalse(result.ok)
+        assertEquals(QualityFlag.INCOMPLETE_CYCLES, result.flag)
+    }
+
+    @Test
+    fun `полный набор циклов принимается`() {
+        val result = QualityCheck.check(
+            features(cycleCount = 3),
+            goodCadence,
+            maxRange = 78.4f,
+            expectedCycles = 3,
+        )
+        assertTrue(result.ok)
+        assertEquals(QualityFlag.OK, result.flag)
     }
 }

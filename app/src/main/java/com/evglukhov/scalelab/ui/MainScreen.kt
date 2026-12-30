@@ -24,6 +24,8 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.platform.LocalView
 import com.evglukhov.scalelab.ui.diagnostics.DiagnosticsScreen
 import com.evglukhov.scalelab.ui.diagnostics.DiagnosticsViewModel
 import com.evglukhov.scalelab.ui.experiment.ExperimentScreen
@@ -41,6 +43,13 @@ private val TABS = listOf(
 
 @Composable
 fun ScaleLabApp(experimentViewModel: ExperimentViewModel) {
+    val experiment by experimentViewModel.state.collectAsStateWithLifecycle()
+    val view = LocalView.current
+    DisposableEffect(view, experiment.automatic) {
+        val previous = view.keepScreenOn
+        if (experiment.automatic) view.keepScreenOn = true
+        onDispose { view.keepScreenOn = previous }
+    }
     var tabIndex by rememberSaveable { mutableIntStateOf(1) }
 
     // При сворачивании приложения эксперимент останавливается и помечается прерванным.
@@ -62,6 +71,7 @@ fun ScaleLabApp(experimentViewModel: ExperimentViewModel) {
                 TABS.forEachIndexed { index, tab ->
                     NavigationBarItem(
                         selected = tabIndex == index,
+                        enabled = !experiment.automatic,
                         onClick = { tabIndex = index },
                         icon = { Icon(tab.icon, contentDescription = tab.label) },
                         label = { Text(tab.label) },
@@ -74,7 +84,9 @@ fun ScaleLabApp(experimentViewModel: ExperimentViewModel) {
             when (tabIndex) {
                 0 -> DiagnosticsScreen(viewModel<DiagnosticsViewModel>())
                 1 -> ExperimentScreen(experimentViewModel)
-                else -> HistoryScreen(viewModel<HistoryViewModel>())
+                else -> HistoryScreen(viewModel<HistoryViewModel>(), onRemoved = { id ->
+                    if (id in experiment.calibration.ids) experimentViewModel.reset()
+                })
             }
         }
     }

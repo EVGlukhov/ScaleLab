@@ -15,7 +15,52 @@ data class BandEnergy(
     val energy: Double,
 )
 
-/** Признаки одного канала (акселерометр) для одной установки предмета. */
+/** Признаки одного цикла возбуждения. Спектр и затухание считаются только внутри цикла. */
+data class CycleFeatures(
+    val index: Int,
+    val sampleCount: Int,
+    val baselineMean: Double,
+    val baselineRms: Double,
+    val baselineStd: Double,
+    val pulseSampleCount: Int,
+    val decaySampleCount: Int,
+    val pulseRms: Double,
+    val decayRms: Double,
+    /** Максимум отклонения модуля ускорения от уровня тары в импульсе и затухании цикла, м/с². */
+    val peak: Double,
+    val peakHz: Double,
+    val bands: List<BandEnergy>,
+    /** Энергия колебаний после выключения вибромотора в этом цикле, м²/с⁴·с. */
+    val decayEnergy: Double,
+    /** Скорость затухания огибающей этого цикла, 1/с. 0 — оценить не удалось. */
+    val decayRatePerSec: Double,
+    val deltaRms: Double,
+    /** Задержка начала отклика от команды вибрации этого цикла, мс. null — не обнаружен. */
+    val onsetOffsetMs: Double?,
+    val baselineDrift: Double,
+    val maxAbsAx: Double,
+    val maxAbsAy: Double,
+    val maxAbsAz: Double,
+    val baselineSpanMs: Double = 0.0,
+    val pulseSpanMs: Double = 0.0,
+    val decaySpanMs: Double = 0.0,
+)
+
+/** Разброс признаков между циклами одной установки. */
+data class Repeatability(
+    val cycleCount: Int,
+    val pulseRmsStd: Double,
+    /** Коэффициент вариации RMS импульса: std / mean. */
+    val pulseRmsCv: Double,
+    val peakHzStd: Double,
+    val peakStd: Double,
+    val deltaRmsStd: Double,
+)
+
+/**
+ * Признаки одного канала (акселерометр) для одной установки предмета.
+ * Агрегаты — средние по циклам; исходные значения по циклам сохранены в [cycles].
+ */
 data class ChannelFeatures(
     val sampleCount: Int,
     val sampleRateHz: Double,
@@ -24,71 +69,153 @@ data class ChannelFeatures(
     val baselineStd: Double,
     val pulseRms: Double,
     val decayRms: Double,
-    /** Максимум отклонения модуля ускорения от уровня тары в импульсе и затухании, м/с². */
     val peak: Double,
     /** Максимальный сырой модуль ускорения за запись, м/с² — для контроля клиппинга. */
     val maxRawMagnitude: Double,
+    /** Максимальные |ax|, |ay|, |az| за запись — клиппинг проверяется по каждой оси. */
+    val maxAbsAx: Double,
+    val maxAbsAy: Double,
+    val maxAbsAz: Double,
     val peakHz: Double,
     val bands: List<BandEnergy>,
-    /** Энергия колебаний после выключения вибромотора, м²/с⁴·с. */
     val decayEnergy: Double,
-    /** Скорость затухания огибающей, 1/с. 0 — оценить не удалось. */
     val decayRatePerSec: Double,
-    /** Изменение амплитуды относительно тары (импульс минус фон). */
     val deltaRms: Double,
-    /** Задержка начала отклика от команды вибрации, мс. null — отклик не обнаружен. */
     val onsetOffsetMs: Double?,
-    /** Дрейф нуля: изменение среднего модуля к концу записи относительно фона. */
     val baselineDrift: Double,
+    val cycles: List<CycleFeatures>,
+    val repeatability: Repeatability,
 )
 
 object FeatureExtractor {
 
     private val BAND_EDGES = doubleArrayOf(0.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0)
 
-    /** Минимальный шаг по времени для оценки разрывов при ресемплинге, с. */
     private const val GAP_FACTOR = Cadence.GAP_FACTOR
 
-    fun extract(samples: List<MotionSample>, vibrationStartNs: Long? = null): ChannelFeatures? {
+    /**
+     * Извлекает признаки по каждому циклу отдельно и агрегирует их.
+     * [vibrationStartsNs] — метки команд вибрации в порядке циклов.
+     */
+    fun extract(
+        samples: List<MotionSample>,
+        vibrationStartsNs: List<Long> = emptyList(),
+    ): ChannelFeatures? {
         if (samples.isEmpty()) return null
-        val baseline = samples.filter { it.phase == RecordingPhase.BASELINE }
-        val pulse = samples.filter { it.phase == RecordingPhase.PULSE }
-        val decay = samples.filter { it.phase == RecordingPhase.DECAY }
-        if (pulse.isEmpty() && decay.isEmpty()) return null
+        val segments = CycleSegmenter.split(samples)
+        if (segments.isEmpty()) return null
 
-        val allTimestamps = samples.map { it.timestampNs }.sorted()
-        val cadence = Cadence.compute(allTimestamps)
-        val sampleRate = if (cadence.effectiveRateHz > 0.0) cadence.effectiveRateHz else 50.0
-
-        val baselineMean = if (baseline.isNotEmpty()) {
-            baseline.map { it.magnitude.toDouble() }.average()
-        } else {
-            samples.map { it.magnitude.toDouble() }.average()
+        val overallCadence = Cadence.compute(samples.map { it.timestampNs })
+        val fallbackRate = if (overallCadence.effectiveRateHz > 0.0) overallCadence.effectiveRateHz else 50.0
+        val cycles = segments.mapIndexed { i, segment ->
+            computeCycle(segment, vibrationStartsNs.getOrNull(i), fallbackRate)
         }
-        val baselineStd = if (baseline.size > 1) {
-            stdDev(baseline.map { it.magnitude.toDouble() }, baselineMean)
-        } else {
-            0.0
-        }
-        val baselineRms = rms(baseline.map { (it.magnitude - baselineMean).toDouble() })
-        val pulseRms = rms(pulse.map { (it.magnitude - baselineMean).toDouble() })
-        val decayRms = rms(decay.map { (it.magnitude - baselineMean).toDouble() })
 
-        val response = pulse + decay
+        val baselineSamples = samples.filter { it.phase == RecordingPhase.BASELINE }
+        val baselineMagnitudes = baselineSamples.map { it.magnitude.toDouble() }
+        val baselineMean = if (baselineMagnitudes.isNotEmpty()) {
+            baselineMagnitudes.average()
+        } else {
+            cycles.map { it.baselineMean }.average()
+        }
+        val baselineStd = if (baselineMagnitudes.size > 1) stdDev(baselineMagnitudes, baselineMean) else 0.0
+        val baselineRms = rms(baselineMagnitudes.map { it - baselineMean })
+
+        val pulseCycles = cycles.filter { it.pulseSampleCount > 0 }
+        val decayCycles = cycles.filter { it.decaySampleCount > 0 }
+        val spectralCycles = cycles.filter { it.peakHz > 0.0 }
+
+        val pulseRms = meanOrZero(pulseCycles.map { it.pulseRms })
+        val decayRms = meanOrZero(decayCycles.map { it.decayRms })
+        val peak = cycles.maxOfOrNull { it.peak } ?: 0.0
+        val deltaRms = meanOrZero(pulseCycles.map { it.deltaRms })
+        val decayEnergy = meanOrZero(decayCycles.map { it.decayEnergy })
+        val decayRate = meanOrZero(decayCycles.map { it.decayRatePerSec })
+        val peakHz = meanOrZero(spectralCycles.map { it.peakHz })
+        val drift = meanOrZero(cycles.map { it.baselineDrift })
+        val onsets = cycles.mapNotNull { it.onsetOffsetMs }
+        val onsetOffsetMs = if (onsets.isNotEmpty()) onsets.average() else null
+
+        val bandCount = BAND_EDGES.size - 1
+        val bands = (0 until bandCount).map { i ->
+            BandEnergy(
+                fromHz = BAND_EDGES[i],
+                toHz = BAND_EDGES[i + 1],
+                energy = meanOrZero(cycles.map { cycle -> cycle.bands.getOrNull(i)?.energy ?: 0.0 }),
+            )
+        }
+
+        val pulseRmsValues = pulseCycles.map { it.pulseRms }
+        val pulseRmsStd = stdDev(pulseRmsValues, meanOrZero(pulseRmsValues))
+        val repeatability = Repeatability(
+            cycleCount = cycles.size,
+            pulseRmsStd = pulseRmsStd,
+            pulseRmsCv = if (pulseRms > 1e-9) pulseRmsStd / pulseRms else 0.0,
+            peakHzStd = stdDev(spectralCycles.map { it.peakHz }, peakHz),
+            peakStd = cycles.map { it.peak }.let { stdDev(it, it.average()) },
+            deltaRmsStd = stdDev(pulseCycles.map { it.deltaRms }, deltaRms),
+        )
+
+        return ChannelFeatures(
+            sampleCount = samples.size,
+            sampleRateHz = fallbackRate,
+            baselineMean = baselineMean,
+            baselineRms = baselineRms,
+            baselineStd = baselineStd,
+            pulseRms = pulseRms,
+            decayRms = decayRms,
+            peak = peak,
+            maxRawMagnitude = samples.maxOf { it.magnitude.toDouble() },
+            maxAbsAx = samples.maxOf { abs(it.ax).toDouble() },
+            maxAbsAy = samples.maxOf { abs(it.ay).toDouble() },
+            maxAbsAz = samples.maxOf { abs(it.az).toDouble() },
+            peakHz = peakHz,
+            bands = bands,
+            decayEnergy = decayEnergy,
+            decayRatePerSec = decayRate,
+            deltaRms = deltaRms,
+            onsetOffsetMs = onsetOffsetMs,
+            baselineDrift = drift,
+            cycles = cycles,
+            repeatability = repeatability,
+        )
+    }
+
+    private fun computeCycle(
+        segment: CycleSegment,
+        vibrationStartNs: Long?,
+        fallbackRateHz: Double,
+    ): CycleFeatures {
+        val baseline = segment.baseline
+        val pulse = segment.pulse
+        val decay = segment.decay
+        val response = segment.response
+        val all = segment.all
+
+        val baselineMagnitudes = baseline.map { it.magnitude.toDouble() }
+        val baselineMean = when {
+            baselineMagnitudes.isNotEmpty() -> baselineMagnitudes.average()
+            response.isNotEmpty() -> response.map { it.magnitude.toDouble() }.average()
+            else -> 0.0
+        }
+        val baselineStd = if (baselineMagnitudes.size > 1) stdDev(baselineMagnitudes, baselineMean) else 0.0
+        val baselineRms = rms(baselineMagnitudes.map { it - baselineMean })
+        val pulseRms = rms(pulse.map { it.magnitude - baselineMean })
+        val decayRms = rms(decay.map { it.magnitude - baselineMean })
         val peak = response.maxOfOrNull { abs(it.magnitude - baselineMean).toDouble() } ?: 0.0
-        val maxRaw = samples.maxOf { it.magnitude.toDouble() }
+
+        val cadence = Cadence.compute(all.map { it.timestampNs })
+        val rate = if (cadence.effectiveRateHz > 0.0) cadence.effectiveRateHz else fallbackRateHz
 
         val decayEnergy = decay.sumOf { s ->
             val c = (s.magnitude - baselineMean).toDouble()
             c * c
-        } * (1.0 / sampleRate)
+        } / rate
+        val decayRate = estimateDecayRate(decay, baselineMean)
 
-        val decayRate = estimateDecayRate(decay)
-
-        val (spectrum, _) = responseSpectrum(response, sampleRate, cadence.medianIntervalMs / 1000.0)
+        val spectrum = responseSpectrum(response, rate, cadence.medianIntervalMs / 1000.0)
         val peakHz = if (spectrum.amplitudes.isNotEmpty()) {
-            val nyquist = sampleRate / 2.0
-            SpectrumAnalyzer.peakFrequency(spectrum, minHz = max(2.0, spectrum.binHz), maxHz = nyquist * 0.95)
+            SpectrumAnalyzer.peakFrequency(spectrum, minHz = max(2.0, spectrum.binHz), maxHz = rate / 2.0 * 0.95)
         } else {
             0.0
         }
@@ -103,22 +230,28 @@ object FeatureExtractor {
 
         val drift = if (decay.isNotEmpty()) {
             val tailSize = max(1, decay.size / 5)
-            val tail = decay.takeLast(tailSize).map { it.magnitude.toDouble() }.average()
-            tail - baselineMean
+            decay.takeLast(tailSize).map { it.magnitude.toDouble() }.average() - baselineMean
         } else {
             0.0
         }
 
-        return ChannelFeatures(
-            sampleCount = samples.size,
-            sampleRateHz = sampleRate,
+        fun spanMs(samples: List<MotionSample>) = if (samples.size < 2) 0.0 else
+            (samples.last().timestampNs - samples.first().timestampNs) / 1_000_000.0
+
+        return CycleFeatures(
+            baselineSpanMs = spanMs(segment.baseline),
+            pulseSpanMs = spanMs(pulse),
+            decaySpanMs = spanMs(decay),
+            index = segment.index,
+            sampleCount = all.size,
             baselineMean = baselineMean,
             baselineRms = baselineRms,
             baselineStd = baselineStd,
+            pulseSampleCount = pulse.size,
+            decaySampleCount = decay.size,
             pulseRms = pulseRms,
             decayRms = decayRms,
             peak = peak,
-            maxRawMagnitude = maxRaw,
             peakHz = peakHz,
             bands = bands,
             decayEnergy = decayEnergy,
@@ -126,6 +259,9 @@ object FeatureExtractor {
             deltaRms = pulseRms - baselineRms,
             onsetOffsetMs = onsetOffsetMs,
             baselineDrift = drift,
+            maxAbsAx = all.maxOfOrNull { abs(it.ax).toDouble() } ?: 0.0,
+            maxAbsAy = all.maxOfOrNull { abs(it.ay).toDouble() } ?: 0.0,
+            maxAbsAz = all.maxOfOrNull { abs(it.az).toDouble() } ?: 0.0,
         )
     }
 
@@ -133,9 +269,9 @@ object FeatureExtractor {
         response: List<MotionSample>,
         sampleRateHz: Double,
         medianIntervalSec: Double,
-    ): Pair<SpectrumAnalyzer.Spectrum, DoubleArray> {
+    ): SpectrumAnalyzer.Spectrum {
         if (response.size < 4) {
-            return SpectrumAnalyzer.Spectrum(DoubleArray(0), DoubleArray(0), sampleRateHz) to DoubleArray(0)
+            return SpectrumAnalyzer.Spectrum(DoubleArray(0), DoubleArray(0), sampleRateHz)
         }
         val firstNs = response.first().timestampNs
         val times = DoubleArray(response.size) { (response[it].timestampNs - firstNs) / 1_000_000_000.0 }
@@ -143,9 +279,9 @@ object FeatureExtractor {
         val gapThreshold = if (medianIntervalSec > 0) medianIntervalSec * GAP_FACTOR * 2 else 0.2
         val uniform = Resampler.longestUniformSegment(times, values, gapThreshold, sampleRateHz)
         if (uniform.size < 4) {
-            return SpectrumAnalyzer.Spectrum(DoubleArray(0), DoubleArray(0), sampleRateHz) to uniform
+            return SpectrumAnalyzer.Spectrum(DoubleArray(0), DoubleArray(0), sampleRateHz)
         }
-        return SpectrumAnalyzer.amplitudeSpectrum(uniform, sampleRateHz) to uniform
+        return SpectrumAnalyzer.amplitudeSpectrum(uniform, sampleRateHz)
     }
 
     private fun bandEnergies(spectrum: SpectrumAnalyzer.Spectrum): List<BandEnergy> {
@@ -166,19 +302,21 @@ object FeatureExtractor {
         return result
     }
 
-    private fun estimateDecayRate(decay: List<MotionSample>): Double {
+    private fun estimateDecayRate(decay: List<MotionSample>, baselineMean: Double): Double {
         if (decay.size < 8) return 0.0
         val half = decay.size / 2
         val first = decay.subList(0, half)
         val second = decay.subList(half, decay.size)
-        val mean = decay.map { it.magnitude.toDouble() }.average()
-        val rmsFirst = rms(first.map { (it.magnitude - mean).toDouble() })
-        val rmsSecond = rms(second.map { (it.magnitude - mean).toDouble() })
+        val rmsFirst = rms(first.map { (it.magnitude - baselineMean).toDouble() })
+        val rmsSecond = rms(second.map { (it.magnitude - baselineMean).toDouble() })
         if (rmsFirst <= 1e-6 || rmsSecond <= 1e-6) return 0.0
         val halfDurationSec = (second.last().timestampNs - first.first().timestampNs) / 1_000_000_000.0 / 2.0
         if (halfDurationSec <= 0.0) return 0.0
         return ln(rmsFirst / rmsSecond) / halfDurationSec
     }
+
+    private fun meanOrZero(values: List<Double>): Double =
+        if (values.isEmpty()) 0.0 else values.average()
 
     private fun rms(values: List<Double>): Double {
         if (values.isEmpty()) return 0.0

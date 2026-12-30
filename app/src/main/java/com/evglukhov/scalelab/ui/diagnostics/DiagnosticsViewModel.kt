@@ -75,10 +75,14 @@ class DiagnosticsViewModel(application: Application) : AndroidViewModel(applicat
         _state.update { it.copy(measuringCadence = true, cadenceProgress = 0f, cadence = null, message = null) }
         measureJob = viewModelScope.launch {
             val durationMs = 10_000L
-            val samples = runner.recordQuiet(durationMs) { elapsed ->
+            val record = runner.recordQuiet(durationMs) { elapsed ->
                 _state.update { it.copy(cadenceProgress = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)) }
             }
-            val stats = Cadence.compute(samples.map { it.timestampNs })
+            if (record.cancelled) {
+                _state.update { it.copy(measuringCadence = false, cadenceProgress = 0f) }
+                return@launch
+            }
+            val stats = Cadence.compute(record.samples.map { it.timestampNs })
             _state.update {
                 it.copy(
                     measuringCadence = false,

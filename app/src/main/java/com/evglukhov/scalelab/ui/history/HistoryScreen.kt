@@ -14,6 +14,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -36,9 +44,30 @@ import java.util.Locale
 @Composable
 fun HistoryScreen(
     viewModel: HistoryViewModel,
+    onRemoved: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+
+    var confirm by rememberSaveable { mutableStateOf(false) }
+    if (confirm) {
+        val selected = state.selectedTrialId
+        AlertDialog(onDismissRequest = { confirm = false },
+            title = { Text(if (selected == null) "Очистить список?" else "Удалить запись?") },
+            text = { Text(if (selected == null) "Старые записи скроются из списка и общего ZIP. Их можно вернуть."
+                else "Эту запись нельзя будет восстановить.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = false
+                    if (selected == null) viewModel.setHidden(true)
+                    else {
+                        onRemoved(selected)
+                        viewModel.delete(selected)
+                    }
+                }, enabled = !state.loading && !state.exporting) { Text(if (selected == null) "Скрыть" else "Удалить") }
+            },
+            dismissButton = { TextButton({ confirm = false }) { Text("Отмена") } })
+    }
 
     LaunchedEffect(Unit) { viewModel.refresh() }
 
@@ -124,7 +153,8 @@ fun HistoryScreen(
             }
 
             Button(
-                onClick = { viewModel.delete(state.selectedTrialId!!) },
+                onClick = { confirm = true },
+                enabled = !state.exporting && !state.loading,
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Удалить серию") }
         }
@@ -147,11 +177,22 @@ fun HistoryScreen(
                         val stamp = System.currentTimeMillis()
                         exportLauncher.launch("scalelab_trials_$stamp.zip")
                     },
-                    enabled = state.trials.isNotEmpty(),
+                    enabled = state.trials.isNotEmpty() && !state.exporting && !state.loading,
                 ) { Text("Экспортировать все") }
             }
         }
 
+        item {
+            Row {
+                TextButton({ confirm = true }, enabled = state.trials.isNotEmpty() && !state.loading && !state.exporting) {
+                    Text("Очистить список")
+                }
+                if (state.hidden) TextButton({ viewModel.setHidden(false) }, enabled = !state.loading && !state.exporting) {
+                    Text("Вернуть скрытые")
+                }
+            }
+        }
+        state.exported?.let { item { ShareZip(it) } }
         state.message?.let { message ->
             item {
                 Card(modifier = Modifier.fillMaxWidth()) {
@@ -217,3 +258,39 @@ private fun formatMass(mg: Long): String =
 
 private fun modeLabel(mode: String): String =
     LoadMode.entries.firstOrNull { it.name == mode }?.label ?: mode
+
+@Composable
+fun ZipExport(ids: List<String>, reverse: Boolean = false) {
+    val prefix = if (reverse) "scalelab_reverse" else "scalelab_calibration"
+    val exporter = androidx.lifecycle.viewmodel.compose.viewModel<HistoryViewModel>(key = "calibrationExport")
+    val state by exporter.state.collectAsStateWithLifecycle()
+    var savedIds by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            savedIds = ArrayList(ids)
+            exporter.export(uri, ids)
+        }
+    }
+    Button(onClick = { launcher.launch("${prefix}_${System.currentTimeMillis()}.zip") },
+        modifier = Modifier.fillMaxWidth(), enabled = !state.exporting) {
+        Text(if (state.exporting) "Сохранение…" else "Сохранить ZIP · ${ids.size} записей")
+    }
+    if (savedIds == ids) {
+        state.message?.let { Text(it) }
+        state.exported?.let { ShareZip(it) }
+    }
+}
+
+@Composable
+private fun ShareZip(uri: Uri) {
+    val context = LocalContext.current
+    OutlinedButton(onClick = {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newRawUri("ScaleLab", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(send, "Отправить архив"))
+    }, modifier = Modifier.fillMaxWidth()) { Text("Отправить ZIP") }
+}

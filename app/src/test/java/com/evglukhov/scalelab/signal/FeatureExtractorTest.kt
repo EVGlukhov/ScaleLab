@@ -31,8 +31,9 @@ class FeatureExtractorTest {
     @Test
     fun `одинаковая запись даёт одинаковые признаки`() {
         val samples = syntheticTrial(seed = 7)
-        val first = FeatureExtractor.extract(samples, vibrationStartNs = pulseStartNs(samples))
-        val second = FeatureExtractor.extract(samples, vibrationStartNs = pulseStartNs(samples))
+        val starts = listOf(pulseStartNs(samples))
+        val first = FeatureExtractor.extract(samples, starts)
+        val second = FeatureExtractor.extract(samples, starts)
 
         assertEquals(first, second)
     }
@@ -40,7 +41,7 @@ class FeatureExtractorTest {
     @Test
     fun `отклик на импульс превышает фон и находится на частоте возбуждения`() {
         val samples = syntheticTrial(seed = 1)
-        val features = FeatureExtractor.extract(samples, vibrationStartNs = pulseStartNs(samples))
+        val features = FeatureExtractor.extract(samples, listOf(pulseStartNs(samples)))
         assertNotNull(features)
         features!!
 
@@ -67,7 +68,7 @@ class FeatureExtractorTest {
                 t += 10_000_000L
             }
         }
-        val features = FeatureExtractor.extract(samples, vibrationStartNs = 1_000_000_000L)
+        val features = FeatureExtractor.extract(samples, listOf(1_000_000_000L))
         assertNotNull(features)
         features!!
 
@@ -91,6 +92,84 @@ class FeatureExtractorTest {
         assertTrue(cadence.maxGapMs > 150.0)
         assertTrue(cadence.gapCount >= 1)
         assertEquals(10.0, cadence.medianIntervalMs, 0.5)
+    }
+
+    @Test
+    fun `каждый цикл анализируется отдельно и оценивается повторяемость`() {
+        val frequencies = listOf(8.0, 12.0, 10.0)
+        val amplitudes = listOf(0.3, 0.5, 0.7)
+        val (samples, starts) = syntheticCycles(frequencies, amplitudes)
+
+        val features = FeatureExtractor.extract(samples, starts)
+        assertNotNull(features)
+        features!!
+
+        // Спектр считается внутри каждого цикла: три разные частоты не смешиваются в один спектр.
+        assertEquals(3, features.cycles.size)
+        frequencies.forEachIndexed { i, expected ->
+            assertEquals("Цикл ${i + 1}", expected, features.cycles[i].peakHz, 1.5)
+        }
+        // Агрегат — среднее по циклам.
+        assertEquals(frequencies.average(), features.peakHz, 1.0)
+        // Разброс между циклами виден и положителен.
+        assertEquals(3, features.repeatability.cycleCount)
+        val peaks = features.cycles.map { it.peak }
+        val mean = peaks.average()
+        val variance = peaks.map { (it - mean) * (it - mean) }.average()
+        assertEquals(kotlin.math.sqrt(variance), features.repeatability.peakStd, 1e-10)
+        assertTrue("Разброс пиковой частоты должен быть положительным", features.repeatability.peakHzStd > 0.5)
+        assertTrue("Разброс RMS импульса должен быть положительным", features.repeatability.pulseRmsStd > 0.05)
+        assertTrue("Коэффициент вариации RMS положителен", features.repeatability.pulseRmsCv > 0.0)
+        // Затухание и задержка отклика считаются в пределах своего цикла.
+        assertTrue(features.cycles.all { it.decayRatePerSec > 0.0 })
+        assertTrue(features.cycles.all { it.onsetOffsetMs != null && it.onsetOffsetMs!! in 0.0..60.0 })
+    }
+
+    @Test
+    fun `запись, оборванная после первого цикла, даёт один цикл`() {
+        val (samples, starts) = syntheticCycles(listOf(10.0, 10.0), listOf(0.5, 0.5))
+        // 100 фона + 40 импульса + 160 затухания = ровно один полный цикл.
+        val partial = samples.take(300)
+
+        val features = FeatureExtractor.extract(partial, starts.take(1))
+        assertNotNull(features)
+        assertEquals(1, features!!.cycles.size)
+        assertEquals(1, features.repeatability.cycleCount)
+        // По одному циклу разброс не определяется.
+        assertEquals(0.0, features.repeatability.pulseRmsStd, 1e-12)
+    }
+
+    /** Несколько циклов подряд: у каждого свои частота и амплитуда возбуждения. */
+    private fun syntheticCycles(
+        frequencies: List<Double>,
+        amplitudes: List<Double>,
+    ): Pair<List<MotionSample>, List<Long>> {
+        val samples = ArrayList<MotionSample>()
+        val starts = ArrayList<Long>()
+        var tNs = 0L
+        val step = (1_000_000_000.0 / sampleRate).toLong()
+
+        frequencies.forEachIndexed { index, frequency ->
+            val amplitude = amplitudes[index]
+            repeat(100) {
+                samples.add(MotionSample(tNs, 0f, 0f, gravity, RecordingPhase.BASELINE))
+                tNs += step
+            }
+            starts.add(tNs)
+            repeat(40) { i ->
+                val t = i / sampleRate
+                val signal = amplitude * sin(2.0 * PI * frequency * t)
+                samples.add(MotionSample(tNs, 0f, 0f, (gravity + signal).toFloat(), RecordingPhase.PULSE))
+                tNs += step
+            }
+            repeat(160) { i ->
+                val t = i / sampleRate
+                val signal = amplitude * exp(-3.0 * t) * sin(2.0 * PI * frequency * t)
+                samples.add(MotionSample(tNs, 0f, 0f, (gravity + signal).toFloat(), RecordingPhase.DECAY))
+                tNs += step
+            }
+        }
+        return samples to starts
     }
 
     private fun pulseStartNs(samples: List<MotionSample>): Long =

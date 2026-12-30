@@ -19,8 +19,10 @@ data class TrialProgress(
 enum class FailureReason(val message: String) {
     NO_ACCELEROMETER("Акселерометр недоступен на этом устройстве"),
     VIBRATION_UNSUPPORTED("Вибромотор недоступен на этом устройстве"),
+    VIBRATION_FAILED("Не удалось запустить вибрацию"),
     CANCELLED("Эксперимент прерван пользователем"),
     INTERRUPTED("Приложение было свёрнуто, запуск помечен как прерванный"),
     NO_DATA("Не удалось записать данные акселерометра"),
+    SAVE_FAILED("Не удалось сохранить запись на устройстве"),
     QUALITY("Запись не прошла проверку качества"),
 }

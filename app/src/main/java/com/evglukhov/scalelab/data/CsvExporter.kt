@@ -18,8 +18,8 @@ object CsvExporter {
         ZipOutputStream(out).use { zip ->
             for (trialId in trialIds) {
                 val dir = repository.trialDir(trialId)
-                if (!dir.isDirectory) continue
-                dir.listFiles()?.sortedBy { it.name }?.forEach { file ->
+                check(dir.isDirectory)
+                checkNotNull(dir.listFiles()).sortedBy { it.name }.forEach { file ->
                     if (file.isFile) {
                         zip.putNextEntry(ZipEntry("$trialId/${file.name}"))
                         file.inputStream().use { it.copyTo(zip) }
@@ -32,7 +32,7 @@ object CsvExporter {
             val summary = buildString {
                 appendLine("trial_id,created_at_epoch_ms,mode,reference_mass_mg,quality_flag,quality_ok,interrupted,peak_hz,delta_rms,pulse_rms")
                 for (trialId in trialIds) {
-                    val s = repository.loadSummary(trialId) ?: continue
+                    val s = checkNotNull(repository.loadSummary(trialId))
                     appendLine(
                         listOf(
                             s.trialId,
@@ -52,7 +52,6 @@ object CsvExporter {
             zip.write(summary.toByteArray(Charsets.UTF_8))
             zip.closeEntry()
         }
-        out.flush()
     }
 
     fun defaultFileName(prefix: String, timestampMs: Long): String = "${prefix}_$timestampMs.zip"

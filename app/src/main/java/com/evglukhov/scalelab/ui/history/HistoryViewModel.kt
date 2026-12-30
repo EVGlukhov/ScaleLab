@@ -24,7 +24,10 @@ data class HistoryUiState(
     val selectedMeta: TrialMeta? = null,
     val selectedSummary: TrialSummary? = null,
     val selectedSamples: List<MotionSample> = emptyList(),
+    val hidden: Boolean = false,
     val loading: Boolean = false,
+    val exported: Uri? = null,
+    val exporting: Boolean = false,
     val message: String? = null,
 )
 
@@ -35,11 +38,23 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     private val _state = MutableStateFlow(HistoryUiState())
     val state: StateFlow<HistoryUiState> = _state.asStateFlow()
 
+    private val preferences = application.getSharedPreferences("history", 0)
+
+    fun setHidden(hide: Boolean) {
+        val cutoff = if (hide) _state.value.trials.maxOfOrNull { it.createdAtEpochMs } ?: return else 0L
+        preferences.edit().putLong("hiddenThrough", cutoff).apply()
+        _state.update { it.copy(message = null, exported = null) }
+        refresh()
+    }
+
     fun refresh() {
         viewModelScope.launch {
             _state.update { it.copy(loading = true) }
-            val trials = withContext(Dispatchers.IO) { repository.listTrials() }
-            _state.update { it.copy(trials = trials, loading = false) }
+            val cutoff = preferences.getLong("hiddenThrough", 0L)
+            val trials = withContext(Dispatchers.IO) {
+                repository.listTrials().filter { it.createdAtEpochMs > cutoff }
+            }
+            _state.update { it.copy(trials = trials, hidden = cutoff > 0, loading = false) }
         }
     }
 
@@ -83,10 +98,12 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun export(uri: Uri, trialIds: List<String>) {
+        if (_state.value.exporting) return
+        _state.update { it.copy(exporting = true, exported = null, message = null) }
         viewModelScope.launch {
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                    checkNotNull(getApplication<Application>().contentResolver.openOutputStream(uri)).use { out ->
                         CsvExporter.writeTrialsZip(repository, trialIds, out)
                     }
                     true
@@ -94,7 +111,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                     false
                 }
             }
-            _state.update { it.copy(message = if (ok) "Экспорт завершён" else "Не удалось выполнить экспорт") }
+            _state.update { it.copy(exporting = false, exported = if (ok) uri else null, message = if (ok) "Экспорт завершён" else "Не удалось выполнить экспорт") }
         }
     }
 

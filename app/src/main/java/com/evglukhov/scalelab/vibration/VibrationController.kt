@@ -7,7 +7,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 
 /** Управление вибромотором. На API 31+ используется VibratorManager, на API 26–30 — Vibrator. */
-class VibrationController(context: Context) {
+class VibrationController(context: Context) : VibrationOutput {
 
     private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
@@ -17,15 +17,15 @@ class VibrationController(context: Context) {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
 
-    val isSupported: Boolean get() = vibrator?.hasVibrator() == true
+    override val isSupported: Boolean get() = vibrator?.hasVibrator() == true
 
-    val hasAmplitudeControl: Boolean get() = isSupported && vibrator?.hasAmplitudeControl() == true
+    override val hasAmplitudeControl: Boolean get() = isSupported && vibrator?.hasAmplitudeControl() == true
 
     /**
      * Подаёт одиночный импульс. Амплитуда 1..255 применяется только при поддержке
      * управления амплитудой, иначе используется амплитуда по умолчанию.
      */
-    fun pulse(durationMs: Long, amplitude: Int): Boolean {
+    override fun pulse(durationMs: Long, amplitude: Int): Boolean {
         val v = vibrator ?: return false
         if (!v.hasVibrator()) return false
         val amp = if (v.hasAmplitudeControl()) {
@@ -41,7 +41,7 @@ class VibrationController(context: Context) {
         }
     }
 
-    fun stop() {
+    override fun stop() {
         try {
             vibrator?.cancel()
         } catch (_: Exception) {

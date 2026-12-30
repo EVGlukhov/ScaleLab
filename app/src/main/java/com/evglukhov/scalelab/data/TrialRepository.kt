@@ -18,18 +18,29 @@ class TrialRepository(private val rootDir: File) {
     fun trialDir(trialId: String): File = File(rootDir, trialId)
 
     fun save(record: TrialRecord): File {
-        val dir = trialDir(record.meta.trialId)
-        dir.mkdirs()
+        val target = trialDir(record.meta.trialId)
+        check(!target.exists())
+        val dir = File(rootDir, ".pending-" + record.meta.trialId)
+        check(dir.mkdirs())
+        try {
+            writeRecord(dir, record)
+            check(dir.renameTo(target))
+            return target
+        } finally {
+            if (dir.exists()) dir.deleteRecursively()
+        }
+    }
+
+    private fun writeRecord(dir: File, record: TrialRecord) {
         File(dir, META_FILE).writeText(record.meta.toJson().toString(2))
         writeMotionCsv(File(dir, MOTION_FILE), record.samples)
         writeEventsCsv(File(dir, EVENTS_FILE), record.events)
         writeFeaturesCsv(File(dir, FEATURES_FILE), record.meta.trialId, record.features, record.quality.flag.label)
         File(dir, RESULT_FILE).writeText(buildResultJson(record).toString(2))
-        return dir
     }
 
     fun listTrials(): List<TrialSummary> {
-        val dirs = rootDir.listFiles { file -> file.isDirectory } ?: return emptyList()
+        val dirs = rootDir.listFiles { file -> file.isDirectory && !file.name.startsWith(".pending-") } ?: return emptyList()
         return dirs.mapNotNull { dir -> loadSummary(dir.name) }
             .sortedByDescending { it.createdAtEpochMs }
     }
@@ -104,7 +115,7 @@ class TrialRepository(private val rootDir: File) {
     }
 
     fun trialIds(): List<String> =
-        (rootDir.listFiles { file -> file.isDirectory } ?: emptyArray()).map { it.name }.sorted()
+        (rootDir.listFiles { file -> file.isDirectory && !file.name.startsWith(".pending-") } ?: emptyArray()).map { it.name }.sorted()
 
     fun rootDir(): File = rootDir
 
@@ -142,13 +153,35 @@ class TrialRepository(private val rootDir: File) {
                 writer.appendLine("$trialId,accelerometer,,,$qualityFlag")
                 return@use
             }
-            val bands = features.bands.joinToString(";") { band ->
-                "${fmt(band.fromHz, 1)}-${fmt(band.toHz, 1)}:${fmt(band.energy, 8)}"
+            // Агрегированная строка по установке и отдельные строки по каждому циклу.
+            writer.appendLine(featureRow(trialId, "accelerometer", features.pulseRms, features.peakHz, features.bands, qualityFlag))
+            features.cycles.forEach { cycle ->
+                writer.appendLine(
+                    featureRow(
+                        trialId,
+                        "accelerometer_c${cycle.index}",
+                        cycle.pulseRms,
+                        cycle.peakHz,
+                        cycle.bands,
+                        qualityFlag,
+                    ),
+                )
             }
-            writer.appendLine(
-                "$trialId,accelerometer,${fmt(features.pulseRms, 8)},${fmt(features.peakHz, 3)},\"$bands\",$qualityFlag",
-            )
         }
+    }
+
+    private fun featureRow(
+        trialId: String,
+        channel: String,
+        rms: Double,
+        peakHz: Double,
+        bands: List<com.evglukhov.scalelab.signal.BandEnergy>,
+        qualityFlag: String,
+    ): String {
+        val bandText = bands.joinToString(";") { band ->
+            "${fmt(band.fromHz, 1)}-${fmt(band.toHz, 1)}:${fmt(band.energy, 8)}"
+        }
+        return "$trialId,$channel,${fmt(rms, 8)},${fmt(peakHz, 3)},\"$bandText\",$qualityFlag"
     }
 
     private fun buildResultJson(record: TrialRecord): JSONObject {
@@ -162,7 +195,21 @@ class TrialRepository(private val rootDir: File) {
         root.put("quality_reason", record.quality.reason ?: JSONObject.NULL)
         root.put("interrupted", record.meta.interrupted)
         root.put("sample_count", record.samples.size)
-        root.put("dropped_samples", 0)
+        root.put("dropped_samples", record.droppedSamples)
+        root.put("is_tare", record.isTare)
+        root.put("placement_id", record.placementId ?: JSONObject.NULL)
+        root.put("repeat_number", record.repeatNumber ?: JSONObject.NULL)
+        root.put("coin_count", record.coinCount)
+        root.put("coin_mass_mg", record.coinMassMg ?: JSONObject.NULL)
+        record.reverseStage?.let {
+            root.put("calibration_protocol", "reverse_v1")
+            root.put("calibration_stage", it)
+        }
+        record.tableRole?.let { root.put("table_calibration_role", it) }
+        record.combination?.let { root.put("coin_combination", it) }
+        record.zeroMean?.let { root.put("empty_mean_rms", it) }
+        root.put("tare_trial_id", record.tareTrialId ?: JSONObject.NULL)
+        root.put("pulse_rms_minus_tare", record.tareDeltaRms ?: JSONObject.NULL)
         root.put("cadence", JSONObject()
             .put("median_interval_ms", record.cadence.medianIntervalMs)
             .put("p95_interval_ms", record.cadence.p95IntervalMs)
@@ -174,15 +221,31 @@ class TrialRepository(private val rootDir: File) {
     }
 
     private fun featuresJson(f: ChannelFeatures): JSONObject {
-        val bands = JSONArray()
-        f.bands.forEach { band ->
-            bands.put(
+        val cycles = JSONArray()
+        f.cycles.forEach { cycle ->
+            cycles.put(
                 JSONObject()
-                    .put("from_hz", band.fromHz)
-                    .put("to_hz", band.toHz)
-                    .put("energy", band.energy),
+                    .put("index", cycle.index)
+                    .put("sample_count", cycle.sampleCount)
+                    .put("baseline_mean", cycle.baselineMean)
+                    .put("baseline_rms", cycle.baselineRms)
+                    .put("baseline_std", cycle.baselineStd)
+                    .put("pulse_rms", cycle.pulseRms)
+                    .put("decay_rms", cycle.decayRms)
+                    .put("peak", cycle.peak)
+                    .put("peak_hz", cycle.peakHz)
+                    .put("band_energy", bandsJson(cycle.bands))
+                    .put("decay_energy", cycle.decayEnergy)
+                    .put("decay_rate_per_s", cycle.decayRatePerSec)
+                    .put("delta_rms", cycle.deltaRms)
+                    .put("onset_offset_ms", cycle.onsetOffsetMs ?: JSONObject.NULL)
+                    .put("baseline_drift", cycle.baselineDrift)
+                    .put("max_abs_ax", cycle.maxAbsAx)
+                    .put("max_abs_ay", cycle.maxAbsAy)
+                    .put("max_abs_az", cycle.maxAbsAz),
             )
         }
+        val r = f.repeatability
         return JSONObject()
             .put("channel", "accelerometer")
             .put("sample_count", f.sampleCount)
@@ -194,13 +257,40 @@ class TrialRepository(private val rootDir: File) {
             .put("decay_rms", f.decayRms)
             .put("peak", f.peak)
             .put("max_raw_magnitude", f.maxRawMagnitude)
+            .put("max_abs_ax", f.maxAbsAx)
+            .put("max_abs_ay", f.maxAbsAy)
+            .put("max_abs_az", f.maxAbsAz)
             .put("peak_hz", f.peakHz)
-            .put("band_energy", bands)
+            .put("band_energy", bandsJson(f.bands))
             .put("decay_energy", f.decayEnergy)
             .put("decay_rate_per_s", f.decayRatePerSec)
             .put("delta_rms", f.deltaRms)
             .put("onset_offset_ms", f.onsetOffsetMs ?: JSONObject.NULL)
             .put("baseline_drift", f.baselineDrift)
+            .put("cycles", cycles)
+            .put(
+                "repeatability",
+                JSONObject()
+                    .put("cycle_count", r.cycleCount)
+                    .put("pulse_rms_std", r.pulseRmsStd)
+                    .put("pulse_rms_cv", r.pulseRmsCv)
+                    .put("peak_hz_std", r.peakHzStd)
+                    .put("peak_std", r.peakStd)
+                    .put("delta_rms_std", r.deltaRmsStd),
+            )
+    }
+
+    private fun bandsJson(bands: List<com.evglukhov.scalelab.signal.BandEnergy>): JSONArray {
+        val array = JSONArray()
+        bands.forEach { band ->
+            array.put(
+                JSONObject()
+                    .put("from_hz", band.fromHz)
+                    .put("to_hz", band.toHz)
+                    .put("energy", band.energy),
+            )
+        }
+        return array
     }
 
     private fun fmt(value: Float, digits: Int): String = fmt(value.toDouble(), digits)

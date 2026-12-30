@@ -125,6 +125,18 @@ data class TrialRecord(
     val features: ChannelFeatures?,
     val cadence: CadenceStats,
     val quality: QualityResult,
+    val isTare: Boolean = false,
+    val tareTrialId: String? = null,
+    val tareDeltaRms: Double? = null,
+    val droppedSamples: Int = 0,
+    val placementId: String? = null,
+    val repeatNumber: Int? = null,
+    val coinCount: Int = 0,
+    val coinMassMg: Long? = null,
+    val tableRole: String? = null,
+    val reverseStage: Int? = null,
+    val combination: String? = null,
+    val zeroMean: Double? = null,
 )
 
 /** Краткая сводка для списка истории. */
