@@ -1,0 +1,26 @@
+{
+    "sourceFile": "app/build.gradle.kts",
+    "activeCommit": 0,
+    "commits": [
+        {
+            "activePatchIndex": 2,
+            "patches": [
+                {
+                    "date": 1798665208060,
+                    "content": "Index: \n===================================================================\n--- \n+++ \n"
+                },
+                {
+                    "date": 1798665377364,
+                    "content": "Index: \n===================================================================\n--- \n+++ \n@@ -45,8 +45,9 @@\n     implementation(libs.androidx.compose.ui.tooling.preview)\n     implementation(libs.androidx.core.ktx)\n     implementation(libs.androidx.lifecycle.runtime.ktx)\n     implementation(libs.androidx.lifecycle.viewmodel.compose)\n+    implementation(libs.androidx.lifecycle.runtime.compose)\n     implementation(libs.kotlinx.coroutines.android)\n     testImplementation(libs.junit)\n     androidTestImplementation(platform(libs.androidx.compose.bom))\n     androidTestImplementation(libs.androidx.compose.ui.test.junit4)\n"
+                },
+                {
+                    "date": 1798665505366,
+                    "content": "Index: \n===================================================================\n--- \n+++ \n@@ -39,8 +39,9 @@\n dependencies {\n     implementation(platform(libs.androidx.compose.bom))\n     implementation(libs.androidx.activity.compose)\n     implementation(libs.androidx.compose.material3)\n+    implementation(libs.androidx.compose.material.icons.core)\n     implementation(libs.androidx.compose.ui)\n     implementation(libs.androidx.compose.ui.graphics)\n     implementation(libs.androidx.compose.ui.tooling.preview)\n     implementation(libs.androidx.core.ktx)\n"
+                }
+            ],
+            "date": 1798665208060,
+            "name": "Commit-0",
+            "content": "plugins {\n    alias(libs.plugins.android.application)\n    alias(libs.plugins.kotlin.compose)\n}\n\nandroid {\n    namespace = \"com.evglukhov.scalelab\"\n    compileSdk {\n        version = release(37)\n    }\n\n    defaultConfig {\n        applicationId = \"com.evglukhov.scalelab\"\n        minSdk = 26\n        targetSdk = 37\n        versionCode = 1\n        versionName = \"1.0\"\n\n        testInstrumentationRunner = \"androidx.test.runner.AndroidJUnitRunner\"\n    }\n\n    buildTypes {\n        release {\n            optimization {\n                enable = true\n                packageScope = setOf(\"androidx.**\", \"kotlin.**\", \"kotlinx.**\")\n            }\n        }\n    }\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_11\n        targetCompatibility = JavaVersion.VERSION_11\n    }\n    buildFeatures {\n        compose = true\n    }\n}\n\ndependencies {\n    implementation(platform(libs.androidx.compose.bom))\n    implementation(libs.androidx.activity.compose)\n    implementation(libs.androidx.compose.material3)\n    implementation(libs.androidx.compose.ui)\n    implementation(libs.androidx.compose.ui.graphics)\n    implementation(libs.androidx.compose.ui.tooling.preview)\n    implementation(libs.androidx.core.ktx)\n    implementation(libs.androidx.lifecycle.runtime.ktx)\n    implementation(libs.androidx.lifecycle.viewmodel.compose)\n    implementation(libs.kotlinx.coroutines.android)\n    testImplementation(libs.junit)\n    androidTestImplementation(platform(libs.androidx.compose.bom))\n    androidTestImplementation(libs.androidx.compose.ui.test.junit4)\n    androidTestImplementation(libs.androidx.espresso.core)\n    androidTestImplementation(libs.androidx.junit)\n    debugImplementation(libs.androidx.compose.ui.test.manifest)\n    debugImplementation(libs.androidx.compose.ui.tooling)\n}"
+        }
+    ]
+}
